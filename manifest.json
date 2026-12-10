@@ -4,8 +4,8 @@
   "description": "Twoje centrum zarządzania nadchodzącymi grami.",
   "start_url": "./pwa-list.html",
   "display": "standalone",
-  "background_color": "#0c0e17",
-  "theme_color": "#0c0e17",
+  "background_color": "#131717",
+  "theme_color": "#131717",
   "icons": [
     {
       "src": "icon-192.png",

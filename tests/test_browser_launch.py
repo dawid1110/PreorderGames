@@ -58,7 +58,7 @@ def mock(route):
 with sync_playwright() as p:
     browser = p.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
     context=browser.new_context(viewport={'width':1440,'height':1000},service_workers='block',accept_downloads=True)
-    context.route('https://preorder-api-pdjz.onrender.com/**', mock)
+    context.route('https://staging-api.invalid/**', mock)
     context.route('https://example.invalid/**', lambda r:r.fulfill(status=200,body='Test document'))
     page=context.new_page(); errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(base+'/v3/index.html?demo=1');expect(page.locator('#app')).to_be_visible();expect(page.locator('#demo-notice')).to_be_visible()
@@ -99,7 +99,7 @@ with sync_playwright() as p:
     print('PASS: desktop/mobile landing, isolated demo, registration, login, feedback, export, admin stats, safe rendering, delete and closed-signup UX')
     context.close()
     # Actual Chromium registration and activation on secure local origin.
-    ctx=browser.new_context();ctx.route('https://preorder-api-pdjz.onrender.com/**', mock)
+    ctx=browser.new_context();ctx.route('https://staging-api.invalid/**', mock)
     pg=ctx.new_page();pg.goto(base+'/v3/index.html');expect(pg.locator('#auth')).to_be_visible();pg.evaluate('navigator.serviceWorker.ready');assert pg.evaluate("navigator.serviceWorker.getRegistration().then(r=>r.scope.endsWith('/v3/'))")
     pg.get_by_role('button',name='Zainstaluj aplikację').first.click();expect(pg.locator('#pwa-dialog')).to_be_visible();print('PASS: browser SW registration and installation instructions')
     ctx.close();browser.close()

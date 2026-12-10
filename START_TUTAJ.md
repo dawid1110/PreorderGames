@@ -1,3 +1,5 @@
+> DEV 1: poniższy dokument dotyczy wersji 3.2.2. Nie wykonuj wdrożenia produkcyjnego na jego podstawie. Aktualna instrukcja: [PH-3.3-DEV1.md](PH-3.3-DEV1.md).
+
 # Preorder Hub 3.2.2 — przywrócenie działania GUI
 
 **Wydanie 20261124-6.** Oparte na Twoim aktualnym archiwum GitHub `PreorderGames-main(1).zip`, a nie na starszym repozytorium. Właściwy backend zachowano bajt w bajt. Nie modyfikowano żadnych danych produkcyjnych.

@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import public_launch as launch
+import gaming36 as g36
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
@@ -98,18 +99,35 @@ async def lifespan(app: FastAPI):
             yield
 
 
+def cors_origins():
+    # Staging uses a separate exact Pages origin, never a wildcard.
+    raw = os.getenv("PH_STAGING_ORIGIN", "").strip()
+    if raw:
+        if not re.fullmatch(r"https://[a-z0-9][a-z0-9-]*\.pages\.dev", raw):
+            raise RuntimeError("PH_STAGING_ORIGIN must be the exact HTTPS Pages project origin")
+        return [raw]
+    if os.getenv("RENDER", "").lower() == "true":
+        raise RuntimeError("Staging branch requires PH_STAGING_ORIGIN on Render")
+    # Offline regression uses the original synthetic origins.
+    return ["https://preordergames.dwiad1110.workers.dev", "http://localhost:5500", "https://preorderhub.pl"]
+
+
 app = FastAPI(title="Preorder Hub API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://preordergames.dwiad1110.workers.dev",
-        "http://localhost:5500",
-        "https://preorderhub.pl",
-    ],
+    allow_origins=cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def no_sensitive_cache(request: Request, call_next):
+    response = await call_next(request)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -200,6 +218,8 @@ class OfferInput(InputModel):
 
 
 class AddPreorderInput(InputModel):
+    status: g36.Status | None = None
+    delivery_date: date | None = None
     title: Text
     platform: Platform
     release_date: str | None = Field(default=None, max_length=40)
@@ -210,6 +230,8 @@ class AddPreorderInput(InputModel):
 
 
 class GameReference(InputModel):
+    version: str | None = Field(default=None, max_length=64)
+    purchase: g36.Purchase | None = None
     game_id: PositiveID | None = Field(default=None, validation_alias=AliasChoices("game_id", "id"))
     title: Text | None = None
     platform: Platform | None = None
@@ -222,6 +244,9 @@ class GameReference(InputModel):
 
 
 class EditPreorderInput(InputModel):
+    version: str | None = Field(default=None, max_length=64)
+    status: g36.Status | None = None
+    delivery_date: date | None = None
     game_id: PositiveID | None = Field(default=None, validation_alias=AliasChoices("game_id", "id"))
     original_title: Text | None = None
     original_platform: Platform | None = None
@@ -249,6 +274,7 @@ class BudgetInput(GameReference):
 
 class CollectionReference(InputModel):
     id: PositiveID
+    version: str | None = Field(default=None, max_length=64)
 
 
 # ==========================================
@@ -505,9 +531,11 @@ async def insert_offers(db, game_id, offers):
 # ==========================================
 # AUTHENTICATION AND PASSWORD MIGRATION
 # ==========================================
-def create_access_token(user_id: int) -> str:
+def create_access_token(user_id: int, sid: str | None = None) -> str:
     now = datetime.now(timezone.utc)
-    return jwt.encode({"sub": str(user_id), "iat": now, "exp": now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)},
+    claims = {"sub": str(user_id), "iat": now, "exp": now + timedelta(minutes=g36.ACCESS_MINUTES if sid else ACCESS_TOKEN_EXPIRE_MINUTES)}
+    if sid: claims["sid"] = sid
+    return jwt.encode(claims,
                       SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -532,6 +560,12 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> int:
         result = await db.execute("SELECT id FROM users WHERE id = ?", [user_id])
         if not result.rows:
             raise unauthorized("Konto nie istnieje")
+        if not g36.ENABLED and payload.get("sid"):
+            raise unauthorized("Tryb sesji zmienił się. Zaloguj się ponownie.")
+        if g36.ENABLED:
+            sid = payload.get("sid")
+            if not isinstance(sid,str) or not (await db.execute("SELECT sid FROM ph36_sessions WHERE sid=? AND user_id=? AND expires_at>?",[sid,user_id,int(time.time())])).rows:
+                raise unauthorized("Sesja zakończona. Zaloguj się ponownie.")
     return user_id
 
 
@@ -604,7 +638,39 @@ async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends
             if update.rows_affected != 1:
                 raise unauthorized("Dane konta zostały zmienione. Zaloguj się ponownie.")
     await launch.record_activity(database, user_id)
+    if g36.ENABLED:
+        async with transaction() as db:
+            if not (await db.execute('SELECT id FROM users WHERE id=?',[user_id])).rows: raise unauthorized()
+            sid, refresh = await g36.new_session(db,user_id)
+        return JSONResponse({"access_token":create_access_token(user_id,sid),"refresh_token":refresh,"token_type":"bearer","user_id":user_id,"username":username},headers={"Cache-Control":"no-store"})
     return {"access_token": create_access_token(user_id), "token_type": "bearer", "user_id": user_id, "username": username}
+
+@app.post('/session/refresh')
+async def refresh_session(data:g36.RefreshInput,request:Request):
+    require_gaming36()
+    launch.rate_auth(request,'refresh')
+    async with transaction() as db:
+        sid,user,refresh=await g36.rotate(db,data.refresh_token)
+        if not (await db.execute('SELECT id FROM users WHERE id=?',[user])).rows: raise unauthorized()
+    return JSONResponse({'access_token':create_access_token(user,sid),'refresh_token':refresh},headers={'Cache-Control':'no-store'})
+
+@app.post('/session/logout')
+async def logout_session(token:str=Depends(oauth2_scheme),user:int=Depends(get_current_user)):
+    require_gaming36()
+    sid=jwt.decode(token,SECRET_KEY,algorithms=[ALGORITHM],options={'verify_exp':False})['sid']
+    async with transaction() as db:
+        await db.execute('DELETE FROM ph36_sessions WHERE sid=? AND user_id=?',[sid,user])
+    return {'status':'success'}
+
+@app.post('/session/logout_all')
+async def logout_all(current_user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with transaction() as db: await db.execute('DELETE FROM ph36_sessions WHERE user_id=?',[current_user])
+    return {'status':'success'}
+
+def require_gaming36():
+    if not g36.ENABLED: raise HTTPException(503,'Moduł 3.6 oczekuje na migrację i włączenie.')
+
 
 
 # ==========================================
@@ -671,20 +737,24 @@ async def get_igdb_cover_url(title: str, state) -> str | None:
 # ==========================================
 @app.get("/get_preorders")
 async def get_preorders(current_user: int = Depends(get_current_user)):
-    async with database() as db:
+    async with (transaction() if g36.ENABLED else database()) as db:
         result = await db.execute("""
             SELECT g.id, g.title, g.platform, g.release_date, g.in_budget, g.cover_url,
                    o.game_id, o.store_name, o.price, o.order_number, o.url
             FROM games g LEFT JOIN store_offers o ON o.game_id = g.id
-            WHERE g.user_id = ? ORDER BY g.id
+            WHERE g.user_id = ? ORDER BY g.id, o.id
         """, [current_user])
+        meta = {}
+        if g36.ENABLED:
+            meta = {r[0]:dict(zip(('version','status','delivery_date'),r[1:])) for r in (await db.execute('SELECT m.game_id,m.version,m.status,m.delivery_date FROM ph36_game_meta m JOIN games g ON g.id=m.game_id WHERE g.user_id=?',[current_user])).rows}
     games = {}
     for row in result.rows:
         game_id, title, platform, release, budget, cover, offer_game_id, store, price, order_no, url = tuple(row)
+        if g36.ENABLED and game_id not in meta: raise HTTPException(503,"Brak metadanych 3.6. Sprawdź migrację.")
         if game_id not in games:
             games[game_id] = {"id": game_id, "game_id": game_id, "title": title, "platform": platform,
                               "release_date": release, "in_budget": bool(budget) if budget is not None else True,
-                              "cover_url": cover, "offers": []}
+                              "cover_url": cover, "offers": [], **meta.get(game_id,{})}
         if offer_game_id is not None:
             games[game_id]["offers"].append({"store_name": store, "price": price, "order_number": order_no, "url": url})
     await launch.record_activity(database, current_user)
@@ -706,6 +776,7 @@ async def add_preorder(data: AddPreorderInput, request: Request, current_user: i
         if game_id is None:
             raise RuntimeError("INSERT did not return a game ID")
         await insert_offers(db, game_id, data.offers)
+        await g36.set_order(db,game_id,data)
     return {"status": "success", "message": "Preorder dodany pomyślnie!", "game_id": game_id}
 
 
@@ -720,6 +791,7 @@ async def edit_preorder(data: EditPreorderInput, request: Request, current_user:
 
     async with transaction() as db:
         game = await find_game(db, current_user, game_id)
+        await g36.check_game(db,game_id,data.version)
         if data.title is not None and game[1] != snapshot[1]:
             raise HTTPException(409, "Tytuł został zmieniony równolegle. Odśwież listę.")
         title = data.title if data.title is not None else game[1]
@@ -740,6 +812,7 @@ async def edit_preorder(data: EditPreorderInput, request: Request, current_user:
         if "offers" in fields:
             await db.execute("DELETE FROM store_offers WHERE game_id = ?", [game_id])
             await insert_offers(db, game_id, data.offers)
+        await g36.set_order(db,game_id,data)
     return {"status": "success", "message": "Preorder zaktualizowany!", "game_id": game_id}
 
 
@@ -747,6 +820,7 @@ async def edit_preorder(data: EditPreorderInput, request: Request, current_user:
 async def delete_game(data: GameReference, current_user: int = Depends(get_current_user)):
     async with transaction() as db:
         game = await find_game(db, current_user, data.game_id, data.title, data.platform)
+        await g36.check_game(db,game[0],data.version)
         await db.execute("DELETE FROM store_offers WHERE game_id = ?", [game[0]])
         await db.execute("DELETE FROM games WHERE id = ? AND user_id = ?", [game[0], current_user])
     return {"status": "success"}
@@ -756,6 +830,7 @@ async def delete_game(data: GameReference, current_user: int = Depends(get_curre
 async def update_budget(data: BudgetInput, current_user: int = Depends(get_current_user)):
     async with transaction() as db:
         game = await find_game(db, current_user, data.game_id, data.title, data.platform)
+        await g36.check_game(db,game[0],data.version)
         await db.execute("UPDATE games SET in_budget = ? WHERE id = ? AND user_id = ?",
                          [int(data.in_budget), game[0], current_user])
     return {"status": "success"}
@@ -766,6 +841,12 @@ async def update_budget(data: BudgetInput, current_user: int = Depends(get_curre
 # ==========================================
 @app.get("/get_collection")
 async def get_collection(current_user: int = Depends(get_current_user)):
+    if g36.ENABLED:
+        async with database() as db:
+            keys=('id','title','platform','release_date','date_added','cover_url','version',*g36.META,'played_minutes')
+            out=await g36.rows(db,'SELECT c.id,c.title,c.platform,c.release_date,c.date_added,c.cover_url,m.version,'+','.join('m.'+k for k in g36.META)+',COALESCE((SELECT SUM(minutes) FROM ph36_play_sessions s WHERE s.collection_id=c.id AND s.user_id=c.user_id),0) FROM collections c LEFT JOIN ph36_collection_meta m ON m.collection_id=c.id WHERE c.user_id=? ORDER BY c.date_added DESC,c.id DESC',[current_user],keys)
+            if any(not g['version'] for g in out): raise HTTPException(503,'Brak metadanych 3.6. Sprawdź migrację.')
+            return out
     async with database() as db:
         result = await db.execute("""
             SELECT id, title, platform, release_date, date_added, cover_url
@@ -779,12 +860,15 @@ async def get_collection(current_user: int = Depends(get_current_user)):
 async def move_to_collection(data: GameReference, current_user: int = Depends(get_current_user)):
     async with transaction() as db:
         game_id, title, platform, release, _, cover = await find_game(db, current_user, data.game_id, data.title, data.platform)
+        await g36.check_game(db,game_id,data.version)
         result = await db.execute("""
             INSERT INTO collections (user_id, title, platform, release_date, cover_url)
             VALUES (?, ?, ?, ?, ?)
         """, [current_user, title, platform, release, cover])
         collection_id = result.last_insert_rowid
-        # Original data model: moving to collection deletes preorder offers.
+        # Preserve offers and observations, without assuming that any offer was paid.
+        if g36.ENABLED:
+            await g36.record_purchase(db,current_user,collection_id,title,platform,data.purchase,await g36.offers(db,game_id),await g36.history(db,game_id))
         await db.execute("DELETE FROM store_offers WHERE game_id = ?", [game_id])
         await db.execute("DELETE FROM games WHERE id = ? AND user_id = ?", [game_id, current_user])
     return {"status": "success", "id": collection_id}
@@ -792,12 +876,130 @@ async def move_to_collection(data: GameReference, current_user: int = Depends(ge
 
 @app.delete("/delete_from_collection")
 async def delete_from_collection(data: CollectionReference, current_user: int = Depends(get_current_user)):
-    async with database() as db:
+    async with (transaction() if g36.ENABLED else database()) as db:
+        if g36.ENABLED: await g36.collection_owner(db,current_user,data.id,data.version,True)
         result = await db.execute("DELETE FROM collections WHERE id = ? AND user_id = ?", [data.id, current_user])
         if result.rows_affected == 0:
             raise HTTPException(404, "Gra nie została znaleziona w kolekcji.")
     return {"status": "success"}
 
+
+
+def collection_release(value):
+    try: return validate_release_date(value)
+    except ValueError as exc: raise HTTPException(422,str(exc)) from None
+
+@app.post('/gaming/collection/import')
+async def collection_import(data:g36.ImportInput,user:int=Depends(get_current_user)):
+    require_gaming36()
+    added=skipped=0
+    async with transaction() as db:
+        if not (await db.execute('SELECT id FROM users WHERE id=?',[user])).rows: raise unauthorized()
+        keys={(normalize(r[0]),normalize(r[1]),r[2],normalize(r[3])) for r in (await db.execute('SELECT c.title,c.platform,m.format,m.edition FROM collections c JOIN ph36_collection_meta m ON m.collection_id=c.id WHERE c.user_id=?',[user])).rows}
+        for item in data.games:
+            title,platform=item.title.strip(),item.platform.strip()
+            if not title or not platform: raise HTTPException(422,'Podaj tytuł i platformę.')
+            release=collection_release(item.release_date)
+            key=(normalize(title),normalize(platform),item.format,normalize(item.edition))
+            if key in keys: skipped+=1; continue
+            r=await db.execute('INSERT INTO collections(user_id,title,platform,release_date) VALUES(?,?,?,?)',[user,title,platform,release])
+            await g36.set_collection(db,r.last_insert_rowid,item)
+            if item.purchase: await g36.record_purchase(db,user,r.last_insert_rowid,title,platform,item.purchase)
+            keys.add(key);added+=1
+    return {'added':added,'skipped':skipped}
+
+@app.post('/gaming/collection/{cid}/purchases')
+async def purchase_add(cid:int,data:g36.Purchase,user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with transaction() as db:
+        title,platform=await g36.collection_owner(db,user,cid)
+        await g36.record_purchase(db,user,cid,title,platform,data)
+    return {'status':'success'}
+
+@app.post('/gaming/collection')
+async def collection_add(data:g36.CollectionData,request:Request,user:int=Depends(get_current_user)):
+    require_gaming36()
+    title,platform=data.title.strip(),data.platform.strip()
+    if not title or not platform: raise HTTPException(422,'Podaj tytuł i platformę.')
+    cover=await get_igdb_cover_url(title,request.app.state)
+    async with transaction() as db:
+        if not (await db.execute('SELECT id FROM users WHERE id=?',[user])).rows: raise unauthorized()
+        r=await db.execute('INSERT INTO collections(user_id,title,platform,cover_url,release_date) VALUES(?,?,?,?,?)',[user,title,platform,cover,collection_release(data.release_date)])
+        cid=r.last_insert_rowid
+        await g36.set_collection(db,cid,data)
+        if data.purchase: await g36.record_purchase(db,user,cid,title,platform,data.purchase)
+    return {'id':cid}
+
+@app.put('/gaming/collection/{cid}')
+async def collection_edit(cid:int,data:g36.CollectionData,user:int=Depends(get_current_user)):
+    require_gaming36()
+    title,platform=data.title.strip(),data.platform.strip()
+    if not title or not platform: raise HTTPException(422,'Podaj tytuł i platformę.')
+    async with transaction() as db:
+        await g36.collection_owner(db,user,cid,data.version,True)
+        if data.purchase is not None: raise HTTPException(422,'Zakupy edytuj osobno.')
+        if 'release_date' in data.model_fields_set:
+            await db.execute('UPDATE collections SET title=?,platform=?,release_date=? WHERE id=? AND user_id=?',[title,platform,collection_release(data.release_date),cid,user])
+        else: await db.execute('UPDATE collections SET title=?,platform=? WHERE id=? AND user_id=?',[title,platform,cid,user])
+        await g36.set_collection(db,cid,data)
+    return {'status':'success'}
+
+@app.get('/gaming/purchases')
+async def purchase_list(user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with database() as db: return await g36.purchases(db,user)
+
+@app.put('/gaming/purchases/{pid}')
+async def purchase_edit(pid:int,data:g36.Purchase,user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with transaction() as db:
+        r=await db.execute('SELECT version FROM ph36_purchases WHERE id=? AND user_id=?',[pid,user])
+        if not r.rows: raise HTTPException(404,'Zakup nie istnieje.')
+        if not data.version or r.rows[0][0]!=data.version: raise HTTPException(409,'Zakup został zmieniony. Odśwież dane.')
+        await db.execute('UPDATE ph36_purchases SET store_name=?,amount_cents=?,purchased_on=?,order_number=?,version=lower(hex(randomblob(16))) WHERE id=? AND user_id=?',[data.store_name,int(data.amount*100) if data.amount is not None else None,data.purchased_on.isoformat() if data.purchased_on else None,data.order_number,pid,user])
+    return {'status':'success'}
+
+@app.delete('/gaming/purchases/{pid}')
+async def purchase_delete(pid:int,version:str='',user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with transaction() as db:
+        r=await db.execute('SELECT version FROM ph36_purchases WHERE id=? AND user_id=?',[pid,user])
+        if not r.rows: raise HTTPException(404,'Zakup nie istnieje.')
+        if not version or r.rows[0][0]!=version: raise HTTPException(409,'Zakup został zmieniony. Odśwież dane.')
+        await db.execute('DELETE FROM ph36_purchases WHERE id=? AND user_id=?',[pid,user])
+    return {'status':'success'}
+
+@app.get('/gaming/offers/{gid}/history')
+async def offer_history(gid:int,user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with transaction() as db:
+        await find_game(db,user,gid)
+        return await g36.history(db,gid)
+
+@app.get('/gaming/collection/{cid}/sessions')
+async def play_list(cid:int,user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with database() as db:
+        await g36.collection_owner(db,user,cid)
+        return await g36.rows(db,'SELECT id,played_on,minutes FROM ph36_play_sessions WHERE collection_id=? AND user_id=? ORDER BY played_on DESC,id DESC',[cid,user],('id','played_on','minutes'))
+
+@app.post('/gaming/collection/{cid}/sessions')
+async def play_add(cid:int,data:g36.PlayInput,user:int=Depends(get_current_user)):
+    require_gaming36()
+    if data.played_on>datetime.now(APP_TIMEZONE).date(): raise HTTPException(422,'Sesja nie może być w przyszłości.')
+    async with transaction() as db:
+        await g36.collection_owner(db,user,cid)
+        r=await db.execute('INSERT INTO ph36_play_sessions(user_id,collection_id,played_on,minutes) VALUES(?,?,?,?)',[user,cid,data.played_on.isoformat(),data.minutes])
+        await db.execute("UPDATE ph36_collection_meta SET play_status=CASE WHEN play_status='backlog' THEN 'playing' ELSE play_status END,version=lower(hex(randomblob(16))) WHERE collection_id=?",[cid])
+    return {'id':r.last_insert_rowid}
+
+@app.delete('/gaming/sessions/{sid}')
+async def play_delete(sid:int,user:int=Depends(get_current_user)):
+    require_gaming36()
+    async with transaction() as db:
+        r=await db.execute('DELETE FROM ph36_play_sessions WHERE id=? AND user_id=?',[sid,user])
+        if not r.rows_affected: raise HTTPException(404,'Sesja nie istnieje.')
+    return {'status':'success'}
 
 # ==========================================
 # WEEKLY TELEGRAM JOB (AUTHORIZED + DEDUP)
@@ -883,6 +1085,63 @@ async def send_weekly_summary(request: Request, user_id: int | None = None):
 @app.get("/ping")
 def keep_alive():
     return {"status": "ok", "message": "Preorder API is running!"}
+
+
+# PH-OPS-001: liveness remains independent of dependencies. Readiness is
+# read-only, checks the columns used by enabled features, and never exposes
+# SQL errors, credentials, or database URLs to an unauthenticated caller.
+READY_TIMEOUT_SECONDS = 5.0
+
+
+@app.get("/health/live")
+def health_live():
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+
+async def check_database_readiness():
+    # Fixed internal identifiers; no user input. LIMIT 0 resolves tables and
+    # columns without returning records or scanning the user data.
+    tables = {
+        "users": "id, username, password_hash",
+        "games": "id, user_id, title, platform, release_date, in_budget, cover_url",
+        "store_offers": "game_id, store_name, price, order_number, url",
+        "collections": "id, user_id, title, platform, release_date, date_added, cover_url",
+    }
+    if g36.ENABLED:
+        tables.update({'ph36_game_meta':'game_id,version,status,delivery_date','ph36_collection_meta':'collection_id,version,'+','.join(g36.META),'ph36_purchases':'user_id,'+','.join(g36.PURCHASE_KEYS),'ph36_play_sessions':'id,user_id,collection_id,played_on,minutes','ph36_offer_history':'game_id,observed_at,store_name,price','ph36_sessions':'sid,user_id,refresh_hash,expires_at'})
+    if launch.settings.enabled:
+        tables.update({
+            "public_activity": "user_id, last_active",
+            "public_feedback": "id, user_id, category, message, created_at",
+            "public_terms_acceptance": "user_id, version, accepted_at",
+            "public_retired_users": "id",
+        })
+    if CRON_SECRET:
+        tables["weekly_summary_runs"] = "user_id, week_start, status"
+    # One statement (plus stream close), rather than a round trip per table.
+    # SQLite resolves every qualified column even when LIMIT 0 returns no rows.
+    columns = ", ".join(f"{table}.{column.strip()}"
+                        for table, names in tables.items()
+                        for column in names.split(","))
+    sources = " CROSS JOIN ".join(tables)
+    async with database() as db:
+        await db.execute(f"SELECT {columns} FROM {sources} LIMIT 0")
+        if g36.ENABLED:
+            triggers = {'ph36_game_insert','ph36_game_update','ph36_game_delete','ph36_offer_insert','ph36_offer_update','ph36_offer_delete','ph36_collection_insert','ph36_collection_update','ph36_collection_delete'}
+            installed={r[0] for r in (await db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'ph36_%'",[])).rows}
+            if not triggers.issubset(installed): raise HTTPException(503,'Niekompletna migracja 3.6.')
+            orphan=await db.execute('SELECT 1 FROM games g LEFT JOIN ph36_game_meta m ON g.id=m.game_id WHERE m.game_id IS NULL UNION ALL SELECT 1 FROM collections c LEFT JOIN ph36_collection_meta m ON c.id=m.collection_id WHERE m.collection_id IS NULL LIMIT 1',[])
+            if orphan.rows: raise HTTPException(503,'Niekompletne metadane 3.6.')
+
+
+@app.get("/health/ready")
+async def health_ready():
+    try:
+        await asyncio.wait_for(check_database_readiness(), timeout=READY_TIMEOUT_SECONDS)
+    except (HTTPException, asyncio.TimeoutError):
+        return JSONResponse({"status": "unavailable"}, status_code=503,
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
 # Optional public-launch account and feedback routes. Existing API stays on api_v2:app.

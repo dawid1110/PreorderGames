@@ -4,6 +4,7 @@ Run: python tests/test_browser_inline.py [--capture]
 """
 import base64
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -50,7 +51,8 @@ def load_landing(page):
     page.wait_for_function("[...document.images].every(n=>n.complete&&n.naturalWidth>0)")
 
 with sync_playwright() as p:
-    browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
+    executable = os.getenv('PH_CHROMIUM_PATH') or ('/usr/bin/chromium' if Path('/usr/bin/chromium').is_file() else None)
+    browser=p.chromium.launch(executable_path=executable,headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
     context=browser.new_context(accept_downloads=True,service_workers='block',viewport={'width':1440,'height':1000})
     context.route('**/*',lambda r:r.abort())
     errors=[]

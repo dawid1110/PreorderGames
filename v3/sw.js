@@ -1,8 +1,8 @@
 'use strict';
-// 3.2.2: online-first PWA. The browser, not the worker, handles every request.
+// Gaming Hub 3.6 RC 1: retain the 3.2.2 online-first PWA policy. The browser, not the worker, handles every request.
 // This emergency release retires all earlier static shell caches immediately.
 // Do not intercept navigation, follow redirects, or synthesize HTML responses.
-const RELEASE = '20261124-6';
+const RELEASE = '20261210-36rc1';
 const PREFIX = 'preorderhub-v3-shell-';
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil((async () => {

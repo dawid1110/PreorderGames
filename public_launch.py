@@ -4,6 +4,7 @@ Enable only after the additive SQL migration and operational/privacy review.
 from __future__ import annotations
 
 import logging
+import gaming36 as g36
 import os
 import re
 import time
@@ -199,7 +200,7 @@ def add_routes(app, *, database, transaction, current_user, verify_password, tel
     @app.get('/account/capabilities')
     async def capabilities(user_id: int = Depends(current_user)):
         return {'public_features': settings.enabled, 'admin': settings.enabled and user_id == settings.admin,
-                'can_delete': settings.enabled and user_id not in (settings.admin, telegram_user_id())}
+                **({'gaming36': True} if g36.ENABLED else {}), 'can_delete': settings.enabled and user_id not in (settings.admin, telegram_user_id())}
 
     @app.post('/feedback')
     async def feedback(data: FeedbackInput, request: Request, user_id: int = Depends(current_user)):
@@ -229,10 +230,11 @@ def add_routes(app, *, database, transaction, current_user, verify_password, tel
             messages = await rows('SELECT id,category,message,created_at FROM public_feedback WHERE user_id = ?', ('id','category','message','created_at'))
             activity = await rows('SELECT last_active FROM public_activity WHERE user_id = ?', ('last_active',))
             consent = await rows('SELECT version,accepted_at FROM public_terms_acceptance WHERE user_id = ?', ('version','accepted_at'))
+            extra = await g36.export_extra(db,user_id) if (await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ph36_purchases'",[])).rows else {}
             weekly = []
             if (await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='weekly_summary_runs'", [])).rows:
                 weekly = await rows('SELECT week_start,status FROM weekly_summary_runs WHERE user_id = ?', ('week_start','status'))
-        return JSONResponse({'format_version': 1, 'exported_at': now_iso(), 'account': {'id':user_id,'username':username}, 'games': games,'offers': offers,'collection':collection,'feedback':messages,'activity':activity,'terms_acceptance':consent,'weekly_summary_runs':weekly}, headers={'Cache-Control':'no-store','Content-Disposition':'attachment; filename="preorderhub-export.json"'})
+        return JSONResponse({'format_version': 1, 'exported_at': now_iso(), 'account': {'id':user_id,'username':username}, 'games': games,'offers': offers,'collection':collection,'feedback':messages,'activity':activity,'terms_acceptance':consent,'weekly_summary_runs':weekly, **extra}, headers={'Cache-Control':'no-store','Content-Disposition':'attachment; filename="preorderhub-export.json"'})
 
     @app.post('/account/delete')
     async def delete_account(data: DeleteAccountInput, request: Request, user_id: int = Depends(current_user)):
@@ -260,6 +262,7 @@ def add_routes(app, *, database, transaction, current_user, verify_password, tel
                 await db.execute(f'DELETE FROM {table} WHERE user_id = ?', [user_id])
             if (await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='weekly_summary_runs'", [])).rows:
                 await db.execute('DELETE FROM weekly_summary_runs WHERE user_id = ?', [user_id])
+            await g36.delete_extra(db,user_id)
             await db.execute('DELETE FROM users WHERE id = ?', [user_id])
         return {'status': 'success'}
 

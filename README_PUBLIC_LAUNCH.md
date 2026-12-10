@@ -21,7 +21,7 @@ Publiczna strona `/` → demo (`/v3/index.html?demo=1`) lub konto (`/v3/index.ht
 | `public_launch.py` | Flagi, limity, rejestracja, dzienna aktywność, zgłoszenia, eksport, usuwanie konta i statystyki |
 | `migrations/0032_public_launch.sql` | Dodatkowe tabele, niepełny schemat, nie kopia bazy |
 | `.env.example` | Przykładowe nazwy zmiennych bez sekretów; ustaw na Render, nie publikuj realnego `.env` |
-| `api.py` i `update-covers.py` | Historyczny backend i narzędzie, nie używać jako bieżącej aplikacji |
+| `api.py` (historia Git) i `update-covers.py` | Historyczny backend usunięty z DEV 1; narzędzie okładek pozostaje poza obrazem API |
 
 ## Endpointy 3.2
 

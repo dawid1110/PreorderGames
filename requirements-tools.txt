@@ -1,0 +1,3 @@
+# Historical maintenance utility update-covers.py; not installed in API image.
+libsql-client>=0.3.1,<0.4
+requests>=2,<3

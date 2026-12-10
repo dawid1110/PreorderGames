@@ -16,14 +16,13 @@ from fastapi.testclient import TestClient
 import api_v2 as main
 import public_launch as launch
 
-SCHEMA = """
-CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL);
-CREATE TABLE games (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL,
- platform TEXT NOT NULL, release_date TEXT, in_budget INTEGER DEFAULT 1, cover_url TEXT);
-CREATE TABLE store_offers (id INTEGER PRIMARY KEY, game_id INTEGER NOT NULL, store_name TEXT NOT NULL
- CHECK(store_name <> 'FAIL_DB'), price REAL NOT NULL, order_number TEXT, url TEXT);
-CREATE TABLE collections (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL,
- platform TEXT NOT NULL, release_date TEXT, date_added TEXT DEFAULT CURRENT_TIMESTAMP, cover_url TEXT);
+from tools.init_reference_db import initialize
+
+# Failure injection is test-only; the reference schema has no magic store names.
+FAILURE_TRIGGER = """
+CREATE TRIGGER test_fail_store BEFORE INSERT ON store_offers
+WHEN NEW.store_name = 'FAIL_DB'
+BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;
 """
 
 
@@ -94,10 +93,9 @@ class TelegramStub:
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     path = tmp_path / 'db.sqlite'
+    initialize(path)
     with sqlite3.connect(path) as conn:
-        conn.executescript(SCHEMA)
-        conn.executescript(Path(__file__).with_name('weekly_summary.sql').read_text())
-        conn.executescript((Path(__file__).resolve().parents[1] / 'migrations/0032_public_launch.sql').read_text())
+        conn.executescript(FAILURE_TRIGGER)
         conn.executemany('INSERT INTO users(id, username, password_hash) VALUES (?, ?, ?)',
                          [(1, 'user1', 'not-a-password'), (2, 'user2', 'not-a-password')])
     for key, value in {

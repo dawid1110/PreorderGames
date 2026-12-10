@@ -1,8 +1,8 @@
 // Jedno miejsce konfiguracji frontendu. Nigdy nie umieszczaj tutaj sekretow.
 window.PREORDER_CONFIG = Object.freeze({
-  version: '3.2.2',
-  release: '20261124-6',
-  apiBase: 'https://preorder-api-pdjz.onrender.com',
+  version: '3.6 RC 1',
+  release: '20261210-36rc1',
+  apiBase: 'https://staging-api.invalid',
   timeoutMs: 60000,
   currency: 'PLN',
   locale: 'pl-PL',

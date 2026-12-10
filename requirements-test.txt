@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==9.0.2
+playwright==1.57.0
+pillow==12.3.0
