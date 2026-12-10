@@ -338,11 +338,13 @@ def decode_db_value(value):
 class TursoHTTPClient:
     def __init__(self, http, url, token):
         self.http = http
-        self.base_url = turso_https_url(url)
+        self.initial_url = turso_https_url(url)
+        self.base_url = self.initial_url
         self.origin = urlsplit(self.base_url)
         self.token = token
         self.baton = None
         self.closed = False
+        self.in_transaction = False
 
     async def __aenter__(self):
         return self
@@ -376,9 +378,6 @@ class TursoHTTPClient:
             if baton is not None and (not isinstance(baton, str) or not baton):
                 raise TursoDatabaseError("INVALID_BATON")
             self.baton = baton
-            if baton is None:
-                # A closed stream must never silently restart inside a transaction.
-                self.closed = True
             if payload.get("base_url") is not None:
                 self._update_base_url(payload["base_url"])
             results = payload["results"]
@@ -398,8 +397,21 @@ class TursoHTTPClient:
             self.closed = True
             raise
         if item["type"] == "error":
-            # A SQL error is not a transport failure: keep the baton for rollback.
+            # Keep a live baton for rollback. Never resume a failed closed stream.
+            if baton is None:
+                self.closed = True
             raise TursoDatabaseError(item.get("error", {}).get("code"))
+        if baton is None:
+            # Successful autocommit operations can close the server stream.
+            # The next independent command may start a fresh stream, but never
+            # resume an interrupted transaction or replay an earlier command.
+            terminal = (command["type"] == "close" or
+                        (command["type"] == "execute" and
+                         command["stmt"]["sql"] in {"COMMIT", "ROLLBACK"}))
+            if self.in_transaction and not terminal:
+                self.closed = True
+                raise TursoDatabaseError("TRANSACTION_STREAM_CLOSED")
+            self.base_url = self.initial_url
         return item["response"]
 
     async def execute(self, sql, args=()):
@@ -414,16 +426,23 @@ class TursoHTTPClient:
         )
 
     async def transaction(self):
+        if self.in_transaction:
+            raise TursoDatabaseError("TRANSACTION_ALREADY_ACTIVE")
+        self.in_transaction = True
         await self.execute("BEGIN IMMEDIATE")
-        if self.closed:
-            raise TursoDatabaseError("TRANSACTION_STREAM_CLOSED")
         return self
 
     async def commit(self):
+        if not self.in_transaction:
+            raise TursoDatabaseError("NO_ACTIVE_TRANSACTION")
         await self.execute("COMMIT")
+        self.in_transaction = False
 
     async def rollback(self):
+        if not self.in_transaction:
+            raise TursoDatabaseError("NO_ACTIVE_TRANSACTION")
         await self.execute("ROLLBACK")
+        self.in_transaction = False
 
     async def close(self):
         if self.closed:

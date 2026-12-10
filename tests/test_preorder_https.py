@@ -35,6 +35,8 @@ class TursoHTTPStub:
         self.fail_next = False
         self.route = False
         self.close_after_begin = False
+        self.close_autocommit = False
+        self.close_after_sql = None
 
     def handle(self, request):
         assert request.url.scheme == 'https'
@@ -63,7 +65,9 @@ class TursoHTTPStub:
             item = {'type': 'ok', 'response': {'type': 'execute', 'result': result}}
         except sqlite3.Error as exc:
             item = {'type': 'error', 'error': {'message': 'simulated SQL failure', 'code': exc.sqlite_errorname}}
-        if self.close_after_begin and stmt['sql'] == 'BEGIN IMMEDIATE':
+        if ((self.close_after_begin and stmt['sql'] == 'BEGIN IMMEDIATE')
+                or (self.close_autocommit and not conn.in_transaction)
+                or (self.close_after_sql and stmt['sql'].lstrip().startswith(self.close_after_sql))):
             conn.close()
             next_baton = None
         else:
