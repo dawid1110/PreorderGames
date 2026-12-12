@@ -99,16 +99,24 @@ async def lifespan(app: FastAPI):
             yield
 
 
-def cors_origins():
-    # Staging uses a separate exact Pages origin, never a wildcard.
-    raw = os.getenv("PH_STAGING_ORIGIN", "").strip()
-    if raw:
-        if not re.fullmatch(r"https://[a-z0-9][a-z0-9-]*\.pages\.dev", raw):
-            raise RuntimeError("PH_STAGING_ORIGIN must be the exact HTTPS Pages project origin")
-        return [raw]
-    if os.getenv("RENDER", "").lower() == "true":
-        raise RuntimeError("Staging branch requires PH_STAGING_ORIGIN on Render")
-    # Offline regression uses the original synthetic origins.
+def cors_origins() -> list[str]:
+    environment = os.getenv("PH_ENVIRONMENT")
+    staging_origin = os.getenv("PH_STAGING_ORIGIN")
+
+    if environment == "production":
+        if staging_origin is not None:
+            raise RuntimeError("Remove PH_STAGING_ORIGIN in production")
+        return ["https://preorderhub.pl"]
+
+    if environment == "staging":
+        if staging_origin != "https://preorderhub-staging.pages.dev":
+            raise RuntimeError("PH_STAGING_ORIGIN must be https://preorderhub-staging.pages.dev on staging")
+        return [staging_origin]
+
+    if environment is not None or "RENDER" in os.environ or staging_origin is not None:
+        raise RuntimeError("Set PH_ENVIRONMENT to production or staging for hosted CORS")
+
+    # Preserve the existing local regression profile; hosted services never fall back to it.
     return ["https://preordergames.dwiad1110.workers.dev", "http://localhost:5500", "https://preorderhub.pl"]
 
 
