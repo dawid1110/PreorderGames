@@ -11,7 +11,9 @@ from test_preorder_https import api, enable_launch, add, preorders
 MIGRATION=Path(__file__).resolve().parents[1]/'migrations/0036_gaming_hub.sql'
 
 def migrate(path):
-    with sqlite3.connect(path) as db: db.executescript(MIGRATION.read_text())
+    with sqlite3.connect(path) as db:
+        db.executescript(MIGRATION.read_text())
+        db.executescript(MIGRATION.with_name("0036_rc2_play_intents.sql").read_text())
 
 def login(client,user=1):
     r=client.post('/login',data={'username':f'user{user}','password':'secure-test-password'})
@@ -129,10 +131,10 @@ def test_collection_validation_and_import_atomic(hub):
 
 def test_play_sessions_and_owner_isolation(hub):
     c,path,owner,other=hub; g=make_collection(c,play_status='backlog'); cid=g['id']
-    assert c.post(f'/gaming/collection/{cid}/sessions',json={'played_on':'2099-01-01','minutes':60}).status_code==422
-    assert c.post(f'/gaming/collection/{cid}/sessions',json={'played_on':'2026-01-01','minutes':0}).status_code==422
-    assert c.post(f'/gaming/collection/{cid}/sessions',json={'played_on':'2026-01-01','minutes':35},headers=auth(other)).status_code==404
-    r=c.post(f'/gaming/collection/{cid}/sessions',json={'played_on':'2026-01-01','minutes':35});assert r.status_code==200,r.text
+    assert c.post(f'/gaming/collection/{cid}/sessions',json={'intent_id':'1'*32,'played_on':'2099-01-01','minutes':60}).status_code==422
+    assert c.post(f'/gaming/collection/{cid}/sessions',json={'intent_id':'1'*32,'played_on':'2026-01-01','minutes':0}).status_code==422
+    assert c.post(f'/gaming/collection/{cid}/sessions',json={'intent_id':'1'*32,'played_on':'2026-01-01','minutes':35},headers=auth(other)).status_code==404
+    r=c.post(f'/gaming/collection/{cid}/sessions',json={'intent_id':'1'*32,'played_on':'2026-01-01','minutes':35});assert r.status_code==200,r.text
     sid=r.json()['id']; col=c.get('/get_collection').json()[0]; assert col['played_minutes']==35 and col['play_status']=='playing' and col['version']!=g['version']
     assert c.get(f'/gaming/collection/{cid}/sessions',headers=auth(other)).status_code==404
     assert c.delete(f'/gaming/sessions/{sid}',headers=auth(other)).status_code==404
@@ -163,12 +165,94 @@ def test_logout_all_and_expired_session(hub):
 
 def test_export_and_account_delete_clean_new_tables(hub,monkeypatch):
     c,path,owner,other=hub; enable_launch(monkeypatch); c.headers.update(auth(other)); g=make_game(c); cid=c.post('/move_to_collection',json={'game_id':g['id'],'version':g['version'],'purchase':{'amount':'40'}}).json()['id']
-    assert c.post(f'/gaming/collection/{cid}/sessions',json={'played_on':'2026-01-01','minutes':10}).status_code==200
+    assert c.post(f'/gaming/collection/{cid}/sessions',json={'intent_id':'1'*32,'played_on':'2026-01-01','minutes':10}).status_code==200
     export=c.get('/account/export').json(); assert export['purchases'][0]['amount_cents']==4000 and export['play_sessions'][0]['minutes']==10
     assert 'refresh_hash' not in json.dumps(export) and other['refresh_token'] not in json.dumps(export)
     assert c.post('/account/delete',json={'password':'secure-test-password','confirmation':'USUN'}).status_code==200
     with sqlite3.connect(path) as db:
-        for table in ('ph36_purchases','ph36_play_sessions','ph36_sessions'):
+        for table in ('ph36_purchases','ph36_play_intents','ph36_play_sessions','ph36_sessions'):
             assert db.execute(f'SELECT COUNT(*) FROM {table} WHERE user_id=2').fetchone()[0]==0
         assert db.execute('SELECT COUNT(*) FROM ph36_collection_meta WHERE collection_id=?',(cid,)).fetchone()[0]==0
     assert c.get('/get_collection').status_code==401
+
+
+def test_play_retry_persists_receipt_and_distinct_intents(hub):
+    c,path,owner,other=hub; g=make_collection(c,play_status='backlog'); cid=g['id']; url=f'/gaming/collection/{cid}/sessions'
+    data={'intent_id':'a'*32,'played_on':'2026-01-01','minutes':35}
+    first=c.post(url,json=data); assert first.status_code==200,first.text
+    v=c.get('/get_collection').json()[0]['version']
+    # New login/client stream after an unobserved success.
+    c.headers.update(auth(login(c)))
+    retry=c.post(url,json=data); assert retry.json()==first.json()
+    col=c.get('/get_collection').json()[0]; assert col['played_minutes']==35 and col['version']==v
+    assert c.post(url,json={**data,'minutes':36}).status_code==409
+    assert c.post(url,json={k:v for k,v in data.items() if k!='intent_id'}).status_code==422
+    assert c.post(url,json=data,headers=auth(other)).status_code==404
+    second=c.post(url,json={**data,'intent_id':'b'*32}); assert second.status_code==200 and second.json()['id']!=first.json()['id']
+    assert c.get('/get_collection').json()[0]['played_minutes']==70
+    assert c.delete('/gaming/sessions/'+str(first.json()['id'])).status_code==200
+    assert c.post(url,json=data).json()==first.json()
+    assert c.get('/get_collection').json()[0]['played_minutes']==35
+    with sqlite3.connect(path) as db: assert db.execute('SELECT COUNT(*) FROM ph36_play_intents').fetchone()[0]==2
+
+
+def test_play_retry_after_rollback(hub):
+    c,path,*_=hub; cid=make_collection(c)['id']; url=f'/gaming/collection/{cid}/sessions'; data={'intent_id':'c'*32,'played_on':'2026-01-01','minutes':35}
+    c.db_stub.close_after_sql='INSERT INTO ph36_play_intents'
+    assert c.post(url,json=data).status_code==500
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT COUNT(*) FROM ph36_play_sessions').fetchone()[0]==0
+        assert db.execute('SELECT COUNT(*) FROM ph36_play_intents').fetchone()[0]==0
+    c.db_stub.close_after_sql=None
+    assert c.post(url,json=data).status_code==200
+    assert c.post(url,json=data).status_code==200
+    assert c.get('/get_collection').json()[0]['played_minutes']==35
+
+
+def test_rc2_migration_required_and_preserves_sessions(hub):
+    c,path,*_=hub; cid=make_collection(c)['id']
+    with sqlite3.connect(path) as db:
+        db.execute('DROP TABLE ph36_play_intents')
+        db.execute('INSERT INTO ph36_play_sessions(user_id,collection_id,played_on,minutes) VALUES(1,?,?,?)',(cid,'2026-01-01',21))
+    assert c.get('/health/ready').status_code==503
+    migrate(path); migrate(path)
+    assert c.get('/health/ready').status_code==200
+    assert c.get('/get_collection').json()[0]['played_minutes']==21
+    with sqlite3.connect(path) as db: assert db.execute('SELECT COUNT(*) FROM ph36_play_intents').fetchone()[0]==0
+
+
+def test_staging_smoke_scenario_locally(hub,monkeypatch):
+    import sys
+    sys.path.insert(0,str(MIGRATION.parents[1]/'tools'))
+    from rc2_staging_smoke import acceptance
+    c,path,owner,other=hub;enable_launch(monkeypatch)
+    def req(method,path,body=None,token=None,expected=200,form=False):
+        kwargs={'headers':{'Authorization':'Bearer '+token} if token else {'Authorization':''}}
+        if body is not None:kwargs['data' if form else 'json']=body
+        r=c.request(method,path,**kwargs)
+        assert r.status_code==expected,(method,path,r.status_code,expected)
+        return r.json()
+    acceptance(req,[('user1','secure-test-password'),('user2','secure-test-password')])
+
+
+def test_play_rejected_future_has_explicit_receipt_and_corrected_intent(hub):
+    c,path,owner,other=hub; cid=make_collection(c)['id']; url=f'/gaming/collection/{cid}/sessions'
+    data={'intent_id':'d'*32,'played_on':'2099-01-01','minutes':35}
+    r=c.post(url,json=data)
+    assert r.status_code==422
+    assert r.json()['detail']=={'code':'PLAY_DATE_FUTURE','outcome':'not_written','intent_id':data['intent_id'],'message':'Sesja nie może być w przyszłości.'}
+    assert c.get(url).json()==[]
+    with sqlite3.connect(path) as db: assert db.execute('SELECT COUNT(*) FROM ph36_play_intents').fetchone()[0]==0
+    r=c.post(url,json={**data,'intent_id':'e'*32,'played_on':'2026-01-01'})
+    assert r.status_code==200
+    assert len(c.get(url).json())==1
+    assert c.get('/get_collection').json()[0]['played_minutes']==35
+    # Receipt takes priority over a date validation after a server clock regression.
+    from datetime import datetime
+    from unittest.mock import patch
+    class Earlier(datetime):
+        @classmethod
+        def now(cls,tz=None):return cls(2025,12,31,tzinfo=tz)
+    with patch.object(main,'datetime',Earlier):
+        retry=c.post(url,json={**data,'intent_id':'e'*32,'played_on':'2026-01-01'})
+    assert retry.status_code==200 and retry.json()==r.json()

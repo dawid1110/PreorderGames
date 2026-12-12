@@ -1,10 +1,11 @@
-# Active API dependencies; direct versions verified on Python 3.13.
-# Transitive dependencies are not locked yet.
-fastapi==0.128.2
+# FINISH-FIRST candidate: security pins. Must pass CI/image audit before staging.
+# Other transitive dependencies resolved at build; actual Render inventory must be audited.
+fastapi==0.163.0
+starlette==1.10.0
 pydantic==2.13.5
 uvicorn==0.48.0
-PyJWT==2.13.0
+PyJWT==2.15.1
 httpx==0.28.1
 argon2-cffi==25.1.0
-python-multipart==0.0.29
+python-multipart==0.0.34
 tzdata==2026.2

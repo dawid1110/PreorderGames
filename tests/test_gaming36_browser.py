@@ -19,7 +19,7 @@ CSP=next(line.strip().split(': ',1)[1] for line in (ROOT/'_headers').read_text()
 @pytest.fixture(params=["inline","https"] if os.getenv("PH36_TEST_ROUTED_HTTPS")=="1" else ["inline"])
 def routed(hub,request):
     client,path,owner,other=hub
-    errors=[]; requestlog=[]
+    errors=[]; requestlog=[]; drop_play=[False]; ambiguous_play=[False]
     with sync_playwright() as p:
         exe=os.getenv('PH_CHROMIUM_PATH') or ('/usr/bin/chromium' if Path('/usr/bin/chromium').is_file() else None)
         browser=p.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
@@ -39,12 +39,18 @@ def routed(hub,request):
                 target=url.path+('?' + url.query if url.query else '')
                 requestlog.append((req.method,url.path))
                 response=client.request(req.method,target,headers=headers,content=req.post_data_buffer)
+                if drop_play[0] and req.method=='POST' and url.path.endswith('/sessions') and response.status_code==200:
+                    drop_play[0]=False; r.abort();return
+                if ambiguous_play[0] and req.method=='POST' and url.path.endswith('/sessions') and response.status_code==200:
+                    ambiguous_play[0]=False; r.fulfill(status=422,headers={'Access-Control-Allow-Origin':SITE,'Content-Type':'application/json'},body=json.dumps({'detail':'Unclassified 422'}));return
                 out={k:v for k,v in response.headers.items() if k.lower() not in ('content-length','transfer-encoding','connection')}
                 r.fulfill(status=response.status_code,headers=out,body=response.content);return
             r.abort()
         context.route('**/*',route)
         page=context.new_page();page.set_default_timeout(10000);page.on('pageerror',lambda e:errors.append(str(e)))
         page._ph36_transport=request.param
+        page._drop_play=drop_play
+        page._ambiguous_play=ambiguous_play
         if request.param=="inline":
             def bridge(source, payload):
                 url=urlsplit(payload["url"]); target=url.path+("?"+url.query if url.query else "")
@@ -52,6 +58,10 @@ def routed(hub,request):
                 headers=payload.get("headers",{});headers.setdefault("Authorization", "")
                 requestlog.append((payload["method"],url.path))
                 response=client.request(payload["method"],target,headers=headers,content=payload.get("body"))
+                if drop_play[0] and payload["method"]=="POST" and url.path.endswith("/sessions") and response.status_code==200:
+                    drop_play[0]=False;return {"status":503,"data":{"detail":"Simulated lost success response"}}
+                if ambiguous_play[0] and payload["method"]=="POST" and url.path.endswith("/sessions") and response.status_code==200:
+                    ambiguous_play[0]=False;return {"status":422,"data":{"detail":"Unclassified 422"}}
                 return {"status":response.status_code,"data":response.json()}
             page.expose_binding("__ph36_api",bridge)
         page.add_init_script("window.cspViolations=[];document.addEventListener('securitypolicyviolation',e=>cspViolations.push(e.violatedDirective));")
@@ -123,4 +133,86 @@ def test_browser_new_features_real_api(routed):
     nav(page,'Ustawienia');page.get_by_label('Motyw',exact=True).select_option('light');assert page.locator('html').get_attribute('data-theme')=='light';page.get_by_label('Pokaż Najbliższa premiera').uncheck();page.get_by_label('Przesuń wyżej Kolekcja').click();page.get_by_label('Rozmiar Kolekcja').select_option('wide');nav(page,'Pulpit');expect(page.locator('.dashboard')).to_have_class(re.compile('custom-dashboard'));expect(page.locator('.dashboard .hero')).to_be_hidden();load_page(page,reload=True);wait_ready(page);expect(page.locator('.dashboard .hero')).to_be_hidden();assert page.locator('html').get_attribute('data-theme')=='light'
     page.set_viewport_size({'width':412,'height':915});expect(page.locator('.dashboard .hero')).to_be_visible();assert page.locator('html').get_attribute('data-theme')=='dark';page.set_viewport_size({'width':1440,'height':1000});expect(page.locator('.dashboard .hero')).to_be_hidden()
     nav(page,'Moja kolekcja');page.get_by_role('button',name='Import / eksport JSON').click();dialog=page.get_by_role('dialog',name='Import / eksport kolekcji');dialog.get_by_label('Lub wklej JSON').fill('{"games":[{"title":"Imported UI","platform":"PC","format":"digital"}]}');dialog.get_by_role('button',name='Importuj kolekcję').click();expect(dialog).to_have_count(0);wait_ready(page);expect(page.get_by_text('Imported UI',exact=True)).to_be_visible()
+    assert not errors,errors
+
+
+def test_browser_play_retry_after_lost_success_and_reload(routed):
+    client,path,owner,other,page,logs,errors=routed
+    make_collection(client, title='Retry game')
+    browser_login(page);nav(page,'Play Center')
+    page.get_by_role('button',name='Zagraj / zapisz sesję').first.click()
+    dialog=page.get_by_role('dialog',name=re.compile('Sesja grania'))
+    dialog.locator('[name=minutes]').fill('35')
+    page._drop_play[0]=True
+    dialog.get_by_role('button',name='Zapisz sesję').click()
+    expect(dialog.get_by_text(re.compile('Nie potwierdzono sesji'))).to_be_visible()
+    assert client.get('/get_collection',headers=auth(owner)).json()[0]['played_minutes']==35
+    load_page(page,reload=True);wait_ready(page);nav(page,'Play Center')
+    page.get_by_role('button',name='Zagraj / zapisz sesję').first.click()
+    dialog=page.get_by_role('dialog',name=re.compile('Sesja grania'))
+    expect(dialog.locator('[name=minutes]')).to_have_value('35')
+    dialog.get_by_role('button',name='Uzgodnij / ponów zapis').click()
+    expect(dialog).to_have_count(0);wait_ready(page)
+    assert client.get('/get_collection',headers=auth(owner)).json()[0]['played_minutes']==35
+    page.get_by_role('button',name='Zagraj / zapisz sesję').first.click()
+    dialog=page.get_by_role('dialog',name=re.compile('Sesja grania'));dialog.locator('[name=minutes]').fill('35')
+    dialog.get_by_role('button',name='Zapisz sesję').click();expect(dialog).to_have_count(0);wait_ready(page)
+    assert client.get('/get_collection',headers=auth(owner)).json()[0]['played_minutes']==70
+    assert not errors,errors
+
+
+@pytest.mark.parametrize("reopen",[False,True],ids=["same-form","reopen"] )
+def test_browser_play_rejected_can_correct_or_cancel(routed,reopen):
+    from datetime import datetime, timedelta, timezone
+    client,path,owner,other,page,logs,errors=routed
+    game=make_collection(client,title='Rejected game');url=f"/gaming/collection/{game['id']}/sessions"
+    browser_login(page);nav(page,'Play Center')
+    # Use a future browser clock, never change the server clock.
+    now=datetime.now(timezone.utc)
+    page.clock.set_fixed_time(now+timedelta(days=2))
+    def open_session():
+        page.get_by_role('button',name='Zagraj / zapisz sesję').first.click()
+        return page.get_by_role('dialog',name=re.compile('Sesja grania'))
+    def reject(dialog):
+        dialog.locator('[name=minutes]').fill('35')
+        dialog.get_by_role('button',name='Zapisz sesję').click()
+        expect(dialog.get_by_text(re.compile('Sesja nie została zapisana'))).to_be_visible()
+        expect(dialog.locator('[name=played_on]')).to_be_editable()
+        expect(dialog.locator('[name=minutes]')).to_be_editable()
+        assert client.get(url,headers=auth(owner)).json()==[]
+        assert client.get('/get_collection',headers=auth(owner)).json()[0]['played_minutes']==0
+        with sqlite3.connect(path) as db: assert db.execute('SELECT COUNT(*) FROM ph36_play_intents').fetchone()[0]==0
+    dialog=open_session();reject(dialog)
+    dialog.get_by_role('button',name='Anuluj sesję').click();expect(dialog).to_have_count(0)
+    dialog=open_session();reject(dialog)
+    page.clock.set_fixed_time(now)
+    if reopen:
+        load_page(page,reload=True);wait_ready(page);nav(page,'Play Center')
+        dialog=open_session()
+    expect(dialog.locator('[name=played_on]')).to_be_editable()
+    dialog.locator('[name=played_on]').fill((now-timedelta(days=1)).date().isoformat())
+    dialog.locator('[name=minutes]').fill('35')
+    dialog.get_by_role('button',name='Zapisz sesję').click();expect(dialog).to_have_count(0);wait_ready(page)
+    assert len(client.get(url,headers=auth(owner)).json())==1
+    assert client.get('/get_collection',headers=auth(owner)).json()[0]['played_minutes']==35
+    assert not errors,errors
+
+
+def test_browser_unclassified_422_preserves_intent_after_commit(routed):
+    client,path,owner,other,page,logs,errors=routed
+    game=make_collection(client,title='Ambiguous rejection');url=f"/gaming/collection/{game['id']}/sessions"
+    browser_login(page);nav(page,'Play Center')
+    page.get_by_role('button',name='Zagraj / zapisz sesję').first.click()
+    dialog=page.get_by_role('dialog',name=re.compile('Sesja grania'));dialog.locator('[name=minutes]').fill('35')
+    page._ambiguous_play[0]=True
+    dialog.get_by_role('button',name='Zapisz sesję').click()
+    expect(dialog.get_by_text(re.compile('Nie potwierdzono sesji'))).to_be_visible()
+    expect(dialog.locator('[name=minutes]')).not_to_be_editable()
+    assert len(client.get(url,headers=auth(owner)).json())==1
+    load_page(page,reload=True);wait_ready(page);nav(page,'Play Center')
+    page.get_by_role('button',name='Zagraj / zapisz sesję').first.click()
+    dialog=page.get_by_role('dialog',name=re.compile('Sesja grania'));expect(dialog.locator('[name=minutes]')).not_to_be_editable()
+    dialog.get_by_role('button',name='Uzgodnij / ponów zapis').click();expect(dialog).to_have_count(0);wait_ready(page)
+    assert len(client.get(url,headers=auth(owner)).json())==1
+    assert client.get('/get_collection',headers=auth(owner)).json()[0]['played_minutes']==35
     assert not errors,errors

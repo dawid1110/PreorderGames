@@ -1005,12 +1005,22 @@ async def play_list(cid:int,user:int=Depends(get_current_user)):
 @app.post('/gaming/collection/{cid}/sessions')
 async def play_add(cid:int,data:g36.PlayInput,user:int=Depends(get_current_user)):
     require_gaming36()
-    if data.played_on>datetime.now(APP_TIMEZONE).date(): raise HTTPException(422,'Sesja nie może być w przyszłości.')
     async with transaction() as db:
         await g36.collection_owner(db,user,cid)
+        previous=await db.execute('SELECT collection_id,played_on,minutes,session_id FROM ph36_play_intents WHERE user_id=? AND intent_id=?',[user,data.intent_id])
+        if previous.rows:
+            old_cid,old_date,old_minutes,sid=previous.rows[0]
+            if (old_cid,old_date,old_minutes)!=(cid,data.played_on.isoformat(),data.minutes):
+                raise HTTPException(409,'Identyfikator zapisu należy do innej sesji.')
+            # Keep receipts even after explicit deletion, so a delayed retry cannot resurrect a session.
+            return {'id':sid,'intent_id':data.intent_id}
+        # Check receipts first: a previous successful intent must remain reconcilable.
+        if data.played_on>datetime.now(APP_TIMEZONE).date():
+            raise HTTPException(422,detail={'code':'PLAY_DATE_FUTURE','outcome':'not_written','intent_id':data.intent_id,'message':'Sesja nie może być w przyszłości.'})
         r=await db.execute('INSERT INTO ph36_play_sessions(user_id,collection_id,played_on,minutes) VALUES(?,?,?,?)',[user,cid,data.played_on.isoformat(),data.minutes])
+        await db.execute('INSERT INTO ph36_play_intents(user_id,intent_id,collection_id,played_on,minutes,session_id) VALUES(?,?,?,?,?,?)',[user,data.intent_id,cid,data.played_on.isoformat(),data.minutes,r.last_insert_rowid])
         await db.execute("UPDATE ph36_collection_meta SET play_status=CASE WHEN play_status='backlog' THEN 'playing' ELSE play_status END,version=lower(hex(randomblob(16))) WHERE collection_id=?",[cid])
-    return {'id':r.last_insert_rowid}
+    return {'id':r.last_insert_rowid,'intent_id':data.intent_id}
 
 @app.delete('/gaming/sessions/{sid}')
 async def play_delete(sid:int,user:int=Depends(get_current_user)):
@@ -1127,7 +1137,7 @@ async def check_database_readiness():
         "collections": "id, user_id, title, platform, release_date, date_added, cover_url",
     }
     if g36.ENABLED:
-        tables.update({'ph36_game_meta':'game_id,version,status,delivery_date','ph36_collection_meta':'collection_id,version,'+','.join(g36.META),'ph36_purchases':'user_id,'+','.join(g36.PURCHASE_KEYS),'ph36_play_sessions':'id,user_id,collection_id,played_on,minutes','ph36_offer_history':'game_id,observed_at,store_name,price','ph36_sessions':'sid,user_id,refresh_hash,expires_at'})
+        tables.update({'ph36_game_meta':'game_id,version,status,delivery_date','ph36_collection_meta':'collection_id,version,'+','.join(g36.META),'ph36_purchases':'user_id,'+','.join(g36.PURCHASE_KEYS),'ph36_play_sessions':'id,user_id,collection_id,played_on,minutes','ph36_play_intents':'user_id,intent_id,collection_id,played_on,minutes,session_id','ph36_offer_history':'game_id,observed_at,store_name,price','ph36_sessions':'sid,user_id,refresh_hash,expires_at'})
     if launch.settings.enabled:
         tables.update({
             "public_activity": "user_id, last_active",

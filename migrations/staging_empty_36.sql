@@ -96,3 +96,16 @@ CREATE TRIGGER IF NOT EXISTS ph36_collection_insert AFTER INSERT ON collections 
 CREATE TRIGGER IF NOT EXISTS ph36_collection_update AFTER UPDATE ON collections BEGIN UPDATE ph36_collection_meta SET version=lower(hex(randomblob(16))) WHERE collection_id=new.id; END;
 CREATE TRIGGER IF NOT EXISTS ph36_collection_delete AFTER DELETE ON collections BEGIN DELETE FROM ph36_collection_meta WHERE collection_id=old.id; DELETE FROM ph36_play_sessions WHERE collection_id=old.id AND user_id=old.user_id; UPDATE ph36_purchases SET collection_id=NULL WHERE collection_id=old.id AND user_id=old.user_id; END;
 COMMIT;
+
+-- RC2: durable receipts. Existing sessions remain unchanged.
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS ph36_play_intents (
+    user_id INTEGER NOT NULL,
+    intent_id TEXT NOT NULL CHECK(length(intent_id)=32),
+    collection_id INTEGER NOT NULL,
+    played_on TEXT NOT NULL,
+    minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440),
+    session_id INTEGER NOT NULL,
+    PRIMARY KEY(user_id,intent_id)
+);
+COMMIT;

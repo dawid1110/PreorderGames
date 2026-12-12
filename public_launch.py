@@ -200,7 +200,7 @@ def add_routes(app, *, database, transaction, current_user, verify_password, tel
     @app.get('/account/capabilities')
     async def capabilities(user_id: int = Depends(current_user)):
         return {'public_features': settings.enabled, 'admin': settings.enabled and user_id == settings.admin,
-                **({'gaming36': True} if g36.ENABLED else {}), 'can_delete': settings.enabled and user_id not in (settings.admin, telegram_user_id())}
+                **({'gaming36': True, 'play_intents': True, 'release': g36.VERSION} if g36.ENABLED else {}), 'can_delete': settings.enabled and user_id not in (settings.admin, telegram_user_id())}
 
     @app.post('/feedback')
     async def feedback(data: FeedbackInput, request: Request, user_id: int = Depends(current_user)):

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 ENABLED = os.getenv('PH36_ENABLED', 'false').lower() == 'true'
 ACCESS_MINUTES = 15
 SESSION_SECONDS = 7 * 86400
-VERSION = '3.6.0-rc.1'
+VERSION = '3.6.0-rc.2'
 Status = Literal['planned','ordered','shipped','delivered','cancelled']
 class Purchase(BaseModel):
     store_name: str | None = Field(default=None,max_length=300)
@@ -37,6 +37,7 @@ class CollectionData(BaseModel):
 class ImportInput(BaseModel):
     games: list[CollectionData] = Field(min_length=1,max_length=200)
 class PlayInput(BaseModel):
+    intent_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     played_on: date
     minutes: int = Field(ge=1,le=1440,strict=True)
 class RefreshInput(BaseModel):
@@ -93,5 +94,5 @@ async def export_extra(db,user):
     # Never export refresh hashes or session identifiers.
     return {'preorder_meta':await rows(db,'SELECT m.game_id,m.status,m.delivery_date FROM ph36_game_meta m JOIN games g ON g.id=m.game_id WHERE g.user_id=?',[user],('game_id','status','delivery_date')),'collection_meta':await rows(db,'SELECT m.collection_id,'+','.join('m.'+k for k in META)+' FROM ph36_collection_meta m JOIN collections c ON c.id=m.collection_id WHERE c.user_id=?',[user],('collection_id',*META)),'purchases':await purchases(db,user),'offer_history':await rows(db,'SELECT h.game_id,h.observed_at,h.store_name,h.price FROM ph36_offer_history h JOIN games g ON g.id=h.game_id WHERE g.user_id=?',[user],('game_id','observed_at','store_name','price')),'play_sessions':await rows(db,'SELECT id,collection_id,played_on,minutes FROM ph36_play_sessions WHERE user_id=?',[user],('id','collection_id','played_on','minutes'))}
 async def delete_extra(db,user):
-    for table in ('ph36_purchases','ph36_play_sessions','ph36_sessions'):
+    for table in ('ph36_purchases','ph36_play_intents','ph36_play_sessions','ph36_sessions'):
         if (await db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?",[table])).rows: await db.execute(f'DELETE FROM {table} WHERE user_id=?',[user])
